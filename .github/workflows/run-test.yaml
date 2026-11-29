@@ -1,25 +1,27 @@
 name: Run tests
 
 on:
-  # run on push in main or rel_* branches excluding changes are only on doc or example folders
-  push:
-    branches:
-      - main
-      - "rel_*"
-      # branches used to test the workflow
-      - "workflow_test_*"
-    paths-ignore:
-      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "pytest selectors to run instead of the full suite"
+        required: false
+        default: ""
+
+env:
+  PIP_INDEX_URL: https://:2022-11-15T14:37:53.675556Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   run-test:
     name: ${{ matrix.python-version }}-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       # run this job using this matrix
       matrix:
         os:
-          - "ubuntu-latest"
+          # ubuntu-latest is now 26.04, which has no prebuilt CPython 3.7-3.9
+          - "ubuntu-22.04"
           - "windows-latest"
           - "macos-latest"
         python-version:
@@ -41,17 +43,61 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v2
 
+      # macos-latest is arm64: no prebuilt CPython 3.7 exists for it, so build it with pyenv
+      - name: Cache pyenv Python 3.7 (macOS arm64)
+        if: runner.os == 'macOS' && matrix.python-version == '3.7'
+        uses: actions/cache@v4
+        with:
+          path: ~/.pyenv/versions/3.7.17
+          key: pyenv-${{ runner.os }}-${{ runner.arch }}-3.7.17
+
+      - name: Set up python 3.7 with pyenv (macOS arm64)
+        if: runner.os == 'macOS' && matrix.python-version == '3.7'
+        env:
+          CFLAGS: -Wno-error=implicit-function-declaration -Wno-error=incompatible-function-pointer-types
+        run: |
+          brew install pyenv
+          export PYENV_ROOT="$HOME/.pyenv"
+          if [ ! -x "$PYENV_ROOT/versions/3.7.17/bin/python" ]; then
+            pyenv install 3.7.17
+          fi
+          echo "$PYENV_ROOT/versions/3.7.17/bin" >> "$GITHUB_PATH"
+
       - name: Set up python
-        uses: actions/setup-python@v2
+        if: runner.os != 'macOS' || matrix.python-version != '3.7'
+        uses: MatteoH2O1999/setup-python@v4
         with:
           python-version: ${{ matrix.python-version }}
           architecture: ${{ matrix.architecture }}
+          cache-build: true
+          allow-build: allow
+          cache: pip
+          cache-dependency-path: |
+            setup.cfg
+            tox.ini
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install --upgrade tox setuptools
+          pip install --upgrade tox "setuptools<66"
           pip list
 
       - name: Run tests
-        run: tox
+        run: tox -- -rfEsxX ${{ inputs.test-filter }}
+
+      - name: Build sdist and wheel
+        if: matrix.os == 'ubuntu-22.04' && matrix.python-version == '3.10'
+        shell: bash
+        run: |
+          # release builds drop the [egg_info] tag_build = dev development tag
+          sed -i 's/^tag_build = dev$/tag_build =/' setup.cfg
+          pip install build==0.9.0 wheel==0.38.4
+          python -m build
+
+      - name: Upload distributions
+        if: matrix.os == 'ubuntu-22.04' && matrix.python-version == '3.10'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
